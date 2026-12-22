@@ -952,6 +952,61 @@ class LibreLaneOutput(unittest.TestCase):
         self.assertNotIn("ain_padres", sv)
         self.assertIn(".ain(ain_PAD)", sv)
 
+    def test_a_bus_that_mixes_functions(self):
+        """Every core port spans the whole bus, whichever pad comes first, so old cores keep their ports."""
+        io, out = [f"x[{i}] [io]" for i in (7, 6, 5, 4)], [f"x[{i}] [out]" for i in (3, 2, 1, 0)]
+        for order in (io + out, out[::-1] + io[::-1]):
+            p = compac_like()
+            p.sides["T"] = order
+            lay = p.layout()
+            self.assertEqual(re.findall(r"^\s+((?:input|output) logic \S+ x_\w+.*)$", chip_core_template_sv(lay), re.M),
+                             ["input logic [7:0] x_i,  // no pad drives bits 3:0, tied to 0",
+                              "output logic [7:0] x_o,", "output logic [7:0] x_oe  // no pad reads bits 3:0"])
+            sv = chip_top_sv(lay)
+            self.assertEqual(re.findall(r"assign (x_p2c\[\d+\]) = 1'b0;", sv), [f"x_p2c[{k}]" for k in (3, 2, 1, 0)])
+
+    def test_every_connected_bit_is_declared_and_every_core_input_bit_driven(self):
+        buses = {"io then out": ["x[3] [io]", "x[2] [io]", "x[1] [out]", "x[0] [out]"],
+                 "out then io": ["x[0] [out]", "x[1] [io]"], "in and out": ["x[1] [in]", "x[0] [out]"],
+                 "tri then out": ["x[1] [tri]", "x[0] [out]"], "out then tri": ["x[0] [out]", "x[1] [tri]"],
+                 "interleaved": ["x[3] [io]", "x[2] [out]", "x[1] [io]", "x[0] [out]"],
+                 "gap": ["x[2] [in]", "x[0] [in]"]}
+        for pdk in ("ihp-sg13g2", "ihp-sg13cmos5l", "sky130A", "gf180mcuD"):
+            for bus, pads in buses.items():
+                with self.subTest(pdk=pdk, bus=bus):
+                    p = prep.Project()
+                    p.settings.pdk = pdk
+                    p.sides["L"], p.sides["T"] = ["IOVDD", "IOVSS", "VDD", "VSS"], pads
+                    sv = chip_top_sv(p.layout())
+                    bits = {n: set(range(int(lo), int(hi) + 1)) for hi, lo, n in re.findall(r"wire \[(\d+):(\d+)\] (\w+)", sv)}
+                    used = {(n, int(k)) for n, k in re.findall(r"\.\w+\(~?(\w+)\[(\d+)\]\)", sv)}
+                    for n, k in used:
+                        self.assertIn(k, bits.get(n, ()), f"{n}[{k}] is not declared")
+                    for n in (n for n in bits if n.startswith("x_")):
+                        self.assertEqual(bits[n], bits["x_PAD"], f"{n} does not span the bus")
+                    driven = used | {(n, int(k)) for n, k in re.findall(r"assign (\w+)\[(\d+)\] = ", sv)}
+                    if "x_p2c" in bits:
+                        self.assertEqual({k for n, k in driven if n == "x_p2c"}, bits["x_p2c"])
+
+    def test_core_net_on_the_pad_pin_of_a_mixed_bus(self):
+        p = prep.Project()
+        p.settings.pdk = "gf180mcuD"
+        p.sides["L"], p.sides["T"] = ["IOVDD", "IOVSS", "VDD", "VSS"], ["a[3] [analog]", "a[2] [analog]", "a[1] [in]", "a[0] [analog]"]
+        lay = p.layout()
+        sv = chip_top_sv(lay)
+        self.assertIn(".a({a_PAD[3:2], a_padres[1], a_PAD[0]})", sv)  # not a_PAD[1], the pad of the input cell
+        self.assertIn("wire [1:1] a_padres;", sv)
+        self.assertIn("inout wire [3:0] a  // no pad connects bit 1", chip_core_template_sv(lay))
+
+    def test_a_signal_name_used_alone_and_as_a_bus(self):
+        p = compac_like()
+        p.sides["T"] = ["s [in]", "s[1] [out]"]
+        lay = p.layout()
+        sv = chip_top_sv(lay)
+        self.assertIn("Signal name used alone and as a bus: s", lay.warnings)
+        self.assertEqual(re.findall(r"\.pad\((s\w*)\)", sv) + re.findall(r"\.pad\((s\w*)\[1\]\)", sv), ["s_PAD", "s_2_PAD"])
+        self.assertIn("// Note: pin 24 s[1]: s is also a single signal, port renamed to s_2_PAD", sv)
+
     def test_chip_top_ports(self):
         sv = chip_top_sv(compac_like(split=True).layout())
         for decl in ("inout wire [8:0] out_PAD", "inout wire [1:0] ain_PAD", "inout wire VDD_ANA",
