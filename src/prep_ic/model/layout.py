@@ -571,6 +571,14 @@ def build_layout(project, selected=None):
         seen.add(k)
     if dup:
         warnings.append("Signal assigned more than once: " + ", ".join(dup))
+    shapes = {}  # name → kinds of signal, one port cannot be single and a bus
+    for p in pins:
+        if p["type"] not in ("pwr", "gnd", "nc"):
+            m = BUS_RE.match(p["name"])
+            shapes.setdefault(verilog_ident(m.group(1) if m else p["name"]), set()).add(bool(m))
+    both = [name for name, kinds in shapes.items() if len(kinds) == 2]
+    if both:
+        warnings.append("Signal name used alone and as a bus: " + ", ".join(both))
     wide = [str(p["no"]) for p in pins if p["w"] > p["pitch"] + 1e-9]
     if wide:
         warnings.append("Pad wider than pitch (overlaps) at pin " + ", ".join(wide))

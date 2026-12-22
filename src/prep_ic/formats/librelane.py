@@ -46,7 +46,7 @@ class PadNames:
                 ident = _ident(sp.domain)
                 self.cut[k] = f"powercut_{ident}" + (f"_{seen_doms[ident]}" if doms[ident] > 1 else "")
                 seen_doms[ident] += 1
-        used_ports = set()
+        used_ports, shapes = set(), set()  # shapes: (base, plain) of the ports so far
         counts = Counter(_ident(p.name) for p in layout.pins)
         seen = Counter()
         for p in layout.pins:
@@ -63,12 +63,16 @@ class PadNames:
             base, index = (_ident(m.group(1)), int(m.group(2))) if m else (ident, None)
             key = (base, index)
             n = 2
-            while key in used_ports:  # duplicate signal name: keep the port unique
+            # a duplicate signal, or a single signal and a bus of one name, which one port cannot be: keep it unique
+            while key in used_ports or (key[0], index is not None) in shapes:
                 key = (f"{base}_{n}", index)
                 n += 1
             if key != (base, index):
-                self.notes.append(f"pin {p.no} {p.name}: duplicate signal, port renamed to {key[0]}_PAD")
+                why = "duplicate signal" if (base, index) in used_ports else \
+                    f"{base} is also a {'bus' if index is None else 'single signal'}"
+                self.notes.append(f"pin {p.no} {p.name}: {why}, port renamed to {key[0]}_PAD")
             used_ports.add(key)
+            shapes.add((key[0], index is None))
             self.port[p.no] = key
             self.label[p.no] = f"{key[0]}_PAD" + (f"[{key[1]}]" if key[1] is not None else "")
 
@@ -418,22 +422,64 @@ def pad_cfg_tcl(layout, source=""):
 
 # ---------------------------------------------------------------- chip_top.sv
 
-def _signals(layout, names):
-    """Ordered signal ports: base → dict(indices, function, pins)."""
+def _signals(layout, names, pdk):
+    """Ordered signal ports: base → dict(indices, pins, roles, on_pad).
+
+    ``roles`` maps each core role to the indices whose IO cell has it, in ``CORE_PORT_SUFFIX``
+    order, since a bus may mix functions. Every core port spans the whole bus all the same, so a
+    pad that changes function changes no port width. ``on_pad`` holds the roles wired to the pad
+    pin itself.
+    """
     sig = OrderedDict()
     for p in layout.pins:
         if p.no not in names.port:
             continue
         base, index = names.port[p.no]
-        s = sig.setdefault(base, {"indices": [], "function": p.function, "pins": []})
+        s = sig.setdefault(base, {"indices": [], "pins": [], "roles": {}, "on_pad": set()})
         if index is not None:
             s["indices"].append(index)
         s["pins"].append(p)
+        pins = pdk.cell(p.function, p.drive, p.variant)[1]
+        for r in pins:
+            if r != "pad":
+                s["roles"].setdefault(r, []).extend([] if index is None else [index])
+                if pins[r] == pins.get("pad"):
+                    s["on_pad"].add(r)
+    for s in sig.values():
+        s["roles"] = {r: s["roles"][r] for r in CORE_PORT_SUFFIX if r in s["roles"]}
     return sig
 
 
-def _range(s):
-    return f"[{max(s['indices'])}:{min(s['indices'])}] " if s["indices"] else ""
+def _range(indices):
+    return f"[{max(indices)}:{min(indices)}] " if indices else ""
+
+
+def _missing(s, role):
+    """Bits of the bus whose pad has no ``role``, highest first."""
+    idx = s["indices"]
+    return [k for k in range(max(idx), min(idx) - 1, -1) if k not in s["roles"][role]] if idx else []
+
+
+def _runs(bits):
+    """Bits (highest first) as runs: ``[(hi, lo), ...]``."""
+    runs = []
+    for k in bits:
+        if runs and runs[-1][1] == k + 1:
+            runs[-1] = (runs[-1][0], k)
+        else:
+            runs.append((k, k))
+    return runs
+
+
+NO_PAD = {"input": "no pad drives {}, tied to 0", "output": "no pad reads {}", "inout": "no pad connects {}"}
+
+
+def _no_pad_note(direction, bits):
+    """Comment on the core port bits without a pad of their role."""
+    if not bits:
+        return ""
+    text = ", ".join(f"{hi}:{lo}" if hi != lo else str(hi) for hi, lo in _runs(bits))
+    return NO_PAD[direction].format(f"bit{'s' * (len(bits) > 1)} {text}")
 
 
 def _rails(layout):
@@ -465,31 +511,29 @@ def _supply_lines(power):
 def chip_top_sv(layout, source="", module="chip_top", core_module="chip_core"):
     pdk = _require_pdk(layout)
     names = PadNames(layout)
-    sig = _signals(layout, names)
+    sig = _signals(layout, names, pdk)
     rails = _rails(layout)
     out = _header("//", layout, pdk, source)
     out += ["// Top level: IO cells of the pad ring and the core. The pad ring itself (fillers,",
             "// corners, bondpads) is placed by LibreLane with pad_cfg.tcl.", "",
             "`default_nettype none", "", f"module {module} ("]
-    ports = [f"    inout wire {_range(s)}{base}_PAD" for base, s in sig.items()]
+    ports = [f"    inout wire {_range(s['indices'])}{base}_PAD" for base, s in sig.items()]
     out.append("`ifdef USE_POWER_PINS")
     out += [f"    inout wire {r}," for r in rails[:-1]] + [f"    inout wire {rails[-1]}" + ("," if ports else "")]
     out.append("`endif")
     out += [line + ("," if i < len(ports) - 1 else "") for i, line in enumerate(ports)]
     out += [");", ""]
 
-    pin_map = {base: pdk.cell(s["function"])[1] for base, s in sig.items()}
-
-    def on_pad(base, role):  # one pin is the bond pad and the core side at once, as in the gf180mcu analog pad
-        return role != "pad" and pin_map[base].get(role) == pin_map[base].get("pad")
-
-    roles_of = {}
     for base, s in sig.items():
-        roles = [r for r in pdk.cell(s["function"])[1] if r != "pad"]
-        roles_of[base] = roles
-        for r in roles:
-            if not on_pad(base, r):
-                out.append(f"    wire {_range(s)}{base}_{NET_SUFFIX[r]};")
+        for r in s["roles"]:
+            net, missing = f"{base}_{NET_SUFFIX[r]}", _missing(s, r)
+            if r in s["on_pad"]:  # one pin is the bond pad and the core side at once, as in the gf180mcu analog pad
+                if missing:  # the core bits without such a pad get a net of their own, not another pad's
+                    out.append(f"    wire {_range(missing)}{net};")
+                continue
+            out.append(f"    wire {_range(s['indices'])}{net};")
+            if CORE_PORT_DIR[r] == "input":  # Yosys' check stops on a core input that nothing drives
+                out += [f"    assign {net}[{k}] = 1'b0;  // no pad drives it" for k in missing]
     out.append("")
 
     for p in layout.pins:
@@ -504,7 +548,7 @@ def chip_top_sv(layout, source="", module="chip_top", core_module="chip_core"):
             base, index = names.port[p.no]
             idx = f"[{index}]" if index is not None else ""
             for role, pin in pins.items():
-                if on_pad(base, role):
+                if role != "pad" and pin == pins.get("pad"):
                     continue
                 net = f"{base}_PAD{idx}" if role == "pad" else f"{base}_{NET_SUFFIX[role]}{idx}"
                 invert = "~" if role in spec.get("active_low", ()) else ""
@@ -539,8 +583,19 @@ def chip_top_sv(layout, source="", module="chip_top", core_module="chip_core"):
 
     core = []
     for base, s in sig.items():
-        for r in roles_of[base]:
-            core.append(f".{base}{CORE_PORT_SUFFIX[r]}({base}_{'PAD' if on_pad(base, r) else NET_SUFFIX[r]})")
+        for r, idx in s["roles"].items():
+            net = f"{base}_{NET_SUFFIX[r]}"
+            if r in s["on_pad"]:  # the pad nets, and the own net of the bits whose pad lacks the role
+                parts = []
+                for k in range(max(s["indices"]), min(s["indices"]) - 1, -1) if _missing(s, r) else ():
+                    name = f"{base}_PAD" if k in idx else net
+                    if parts and parts[-1][0] == name:
+                        parts[-1][2] = k
+                    else:
+                        parts.append([name, k, k])
+                net = "{" + ", ".join(f"{n}[{hi}:{lo}]" if hi != lo else f"{n}[{hi}]" for n, hi, lo in parts) + "}" \
+                    if parts else f"{base}_PAD"
+            core.append(f".{base}{CORE_PORT_SUFFIX[r]}({net})")
     core_power = layout.supply_nets(("vdd", "vss"))
     out += [f"    {core_module} i_{core_module} ("]
     out.append("`ifdef USE_POWER_PINS")
@@ -557,13 +612,14 @@ def chip_core_template_sv(layout, source="", core_module="chip_core", macros=())
     """Port list of the core as instantiated by chip_top.sv, as a starting point."""
     pdk = _require_pdk(layout)
     names = PadNames(layout)
-    sig = _signals(layout, names)
+    sig = _signals(layout, names, pdk)
     ports = [f"    inout wire {r}" for r in layout.supply_nets(("vdd", "vss"))]
-    body = []
+    body = []  # (port, comment)
     for base, s in sig.items():
-        for r in [r for r in pdk.cell(s["function"])[1] if r != "pad"]:
+        for r in s["roles"]:
             kind = "wire" if r == "analog" else "logic"
-            body.append(f"    {CORE_PORT_DIR[r]} {kind} {_range(s)}{base}{CORE_PORT_SUFFIX[r]}")
+            note = _no_pad_note(CORE_PORT_DIR[r], _missing(s, r))
+            body.append((f"    {CORE_PORT_DIR[r]} {kind} {_range(s['indices'])}{base}{CORE_PORT_SUFFIX[r]}", note))
     out = _header("//", layout, pdk, source)
     out += ["// Template of the core ports expected by chip_top.sv. Copy it into your core and",
             "// fill in the logic; it is not overwritten by later exports of chip_top.sv.", "",
@@ -571,7 +627,7 @@ def chip_core_template_sv(layout, source="", core_module="chip_core", macros=())
     out.append("`ifdef USE_POWER_PINS")
     out += [p + "," for p in ports[:-1]] + [ports[-1] + ("," if body else "")]
     out.append("`endif")
-    out += [b + ("," if i < len(body) - 1 else "") for i, b in enumerate(body)]
+    out += [b + ("," if i < len(body) - 1 else "") + (f"  // {note}" if note else "") for i, (b, note) in enumerate(body)]
     out += [");", "", "    // core logic", ""]
     placed = [m for m in macros if not m.placeholder]
     if placed:
